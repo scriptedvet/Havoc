@@ -31,6 +31,8 @@
 --   luaU:make_setF: create a chunk writer that writes to a file
 --   (lua.h contains a typedef for lua_Writer/lua_Chunkwriter, and
 --    a Lua-based implementation exists, writer() in lstrlib.c)
+-- * make_setS now buffers into a table and joins once on the final nil write
+--   (the old string append per write was quadratic on big chunks)
 -- * luaU:ttype(o) (from lobject.h)
 -- * for converting number types to its binary equivalent:
 --   luaU:from_double(x): encode double value for writing
@@ -59,6 +61,7 @@
 --requires luaP
 local luaU = {}
 local luaP = import('/Dependencies/CodeP.lua')
+local slice = (getgenv and getgenv().LBI_SLICE) or function() end
 
 -- mark for precompiled code ('<esc>Lua') (from lua.h)
 luaU.LUA_SIGNATURE = "\27Lua"
@@ -88,10 +91,15 @@ luaU.LUAC_HEADERSIZE = 12       -- size of header of binary files
 function luaU:make_setS()
   local buff = {}
         buff.data = ""
+  local parts, n = {}, 0
   local writer =
     function(s, buff)  -- chunk writer
-      if not s then return 0 end
-      buff.data = buff.data..s
+      if not s then  -- end of stream: build the final string once
+        buff.data = table.concat(parts)
+        return 0
+      end
+      n = n + 1
+      parts[n] = s
       return 0
     end
   return writer, buff
@@ -141,7 +149,9 @@ end
 -- * luaU:from_double() and luaU:from_int() are adapted from ChunkBake
 -- * supports +/- Infinity, but not denormals or NaNs
 -----------------------------------------------------------------------
+local spack = string.pack
 function luaU:from_double(x)
+  if spack then return spack("<d", x) end
   local function grab_byte(v)
     local c = v % 256
     return (v - c) / 256, string.char(c)
@@ -172,14 +182,12 @@ end
 -- * input value assumed to not overflow, can be signed/unsigned
 -----------------------------------------------------------------------
 function luaU:from_int(x)
-  local v = ""
   x = math.floor(x)
   if x < 0 then x = 4294967296 + x end  -- ULONG_MAX+1
-  for i = 1, 4 do
-    local c = x % 256
-    v = v..string.char(c); x = math.floor(x / 256)
-  end
-  return v
+  local a = x % 256; x = (x - a) / 256
+  local b = x % 256; x = (x - b) / 256
+  local c = x % 256; x = (x - c) / 256
+  return string.char(a, b, c, x % 256)
 end
 
 --[[--------------------------------------------------------------------
@@ -250,8 +258,10 @@ function luaU:DumpCode(f, D)
   local n = f.sizecode
   --was DumpVector
   self:DumpInt(n, D)
+  local code = f.code
   for i = 0, n - 1 do
-    self:DumpBlock(luaP:Instruction(f.code[i]), D)
+    self:DumpBlock(luaP:Instruction(code[i]), D)
+    if i % 4096 == 4095 then slice() end
   end
 end
 
