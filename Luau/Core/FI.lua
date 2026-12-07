@@ -1,1077 +1,1112 @@
+--[[
+	FI.lua - Lua 5.1 bytecode VM written in Luau (FiOne derivative), performance rework.
+
+	What changed vs. the original:
+	  * No pcall per emulated call (the old one hit Luau's ~200 nested C-call limit, so
+	    recursion in emulated code died early). Errors now propagate natively.
+	    Set getgenv().LBI_CONFIG.TraceErrors = true to get the old "script:line:" errors back
+	    (that uses a second, pc-tracking copy of the loop + pcall per call).
+	  * Constants live behind the stack's __index, so RK operands need no branching.
+	  * Compare/test ops are fused with their following JMP; jump targets are precomputed.
+	  * CALL / RETURN / TFORLOOP are specialised and do not allocate tables in the common cases.
+	  * No per-call state table, no per-call varargs table for non-vararg functions.
+	  * Deserialiser reads bytes directly (no float pow per byte), skips debug info unless tracing,
+	  * and yields to the scheduler (time-sliced) while loading big chunks.
+	  * Bug fixes: SETLIST with C == 0, VARARG with B ~= 0, FORLOOP with step == 0,
+	  * CONCAT is now right associative, non-string errors are no longer stringified.
+]]
+
 local bit = bit32
+local band, rshift = bit.band, bit.rshift
 local unpack = table.unpack or unpack
+local pack = table.pack
+local select, type, next, tonumber, error = select, type, next, tonumber, error
+local setmetatable, getmetatable, rawget = setmetatable, getmetatable, rawget
+local sbyte, ssub, sformat, smatch = string.byte, string.sub, string.format, string.match
+local sunpack = string.unpack
+
+local CONFIG = (getgenv and getgenv().LBI_CONFIG) or {}
+local TRACE = CONFIG.TraceErrors == true
+local slice = (getgenv and getgenv().LBI_SLICE) or function() end
 
 local stm_lua_bytecode
 local wrap_lua_func
-local stm_lua_func
 
--- SETLIST config
-local FIELDS_PER_FLUSH = 50
-
--- remap for better lookup
+-- remap for better lookup (original opcode -> dispatch id)
 local OPCODE_RM = {
-	-- level 1
-	[22] = 18, -- JMP
-	[31] = 8, -- FORLOOP
-	[33] = 28, -- TFORLOOP
-	-- level 2
-	[0] = 3, -- MOVE
-	[1] = 13, -- LOADK
-	[2] = 23, -- LOADBOOL
-	[26] = 33, -- TEST
-	-- level 3
-	[12] = 1, -- ADD
-	[13] = 6, -- SUB
-	[14] = 10, -- MUL
-	[15] = 16, -- DIV
-	[16] = 20, -- MOD
-	[17] = 26, -- POW
-	[18] = 30, -- UNM
-	[19] = 36, -- NOT
-	-- level 4
-	[3] = 0, -- LOADNIL
-	[4] = 2, -- GETUPVAL
-	[5] = 4, -- GETGLOBAL
-	[6] = 7, -- GETTABLE
-	[7] = 9, -- SETGLOBAL
-	[8] = 12, -- SETUPVAL
-	[9] = 14, -- SETTABLE
-	[10] = 17, -- NEWTABLE
-	[20] = 19, -- LEN
-	[21] = 22, -- CONCAT
-	[23] = 24, -- EQ
-	[24] = 27, -- LT
-	[25] = 29, -- LE
-	[27] = 32, -- TESTSET
-	[32] = 34, -- FORPREP
-	[34] = 37, -- SETLIST
-	-- level 5
-	[11] = 5, -- SELF
-	[28] = 11, -- CALL
-	[29] = 15, -- TAILCALL
-	[30] = 21, -- RETURN
-	[35] = 25, -- CLOSE
-	[36] = 31, -- CLOSURE
-	[37] = 35, -- VARARG
+	[22] = 18, [31] = 8, [33] = 28,
+	[0] = 3, [1] = 13, [2] = 23, [26] = 33,
+	[12] = 1, [13] = 6, [14] = 10, [15] = 16, [16] = 20, [17] = 26, [18] = 30, [19] = 36,
+	[3] = 0, [4] = 2, [5] = 4, [6] = 7, [7] = 9, [8] = 12, [9] = 14, [10] = 17, [20] = 19,
+	[21] = 22, [23] = 24, [24] = 27, [25] = 29, [27] = 32, [32] = 34, [34] = 37,
+	[11] = 5, [28] = 11, [29] = 15, [30] = 21, [35] = 25, [36] = 31, [37] = 35,
 }
 
--- opcode types for getting values
-local OPCODE_T = {
-	[0] = 'ABC',
-	'ABx',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABx',
-	'ABC',
-	'ABx',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'AsBx',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABC',
-	'AsBx',
-	'AsBx',
-	'ABC',
-	'ABC',
-	'ABC',
-	'ABx',
-	'ABC',
+-- instruction formats by original opcode: 1 = ABC, 2 = ABx, 3 = AsBx
+local OPCODE_F = {
+	[0] = 1, 2, 1, 1, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 1, 1, 1, 2, 1,
 }
 
-local OPCODE_M = {
-	[0] = {b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgK', c = 'OpArgN'},
-	{b = 'OpArgU', c = 'OpArgU'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgU', c = 'OpArgN'},
-	{b = 'OpArgK', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgN'},
-	{b = 'OpArgU', c = 'OpArgN'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgU', c = 'OpArgU'},
-	{b = 'OpArgR', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgR'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgK', c = 'OpArgK'},
-	{b = 'OpArgR', c = 'OpArgU'},
-	{b = 'OpArgR', c = 'OpArgU'},
-	{b = 'OpArgU', c = 'OpArgU'},
-	{b = 'OpArgU', c = 'OpArgU'},
-	{b = 'OpArgU', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgR', c = 'OpArgN'},
-	{b = 'OpArgN', c = 'OpArgU'},
-	{b = 'OpArgU', c = 'OpArgU'},
-	{b = 'OpArgN', c = 'OpArgN'},
-	{b = 'OpArgU', c = 'OpArgN'},
-	{b = 'OpArgU', c = 'OpArgN'},
-}
+local M_MOVE = OPCODE_RM[0]
+local D_EQ, D_LT, D_LE, D_TEST, D_TESTSET, D_TFORLOOP = 24, 27, 29, 33, 32, 28
+local D_JMP, D_FORLOOP, D_FORPREP, D_SETLIST, D_CLOSURE = 18, 8, 34, 37, 31
+local D_LOADK, D_GETGLOBAL, D_SETGLOBAL = 13, 4, 9
 
--- int rd_int_basic(string src, int s, int e, int d)
--- @src - Source binary string
--- @s - Start index of a little endian integer
--- @e - End index of the integer
--- @d - Direction of the loop
-local function rd_int_basic(src, s, e, d)
-	local num = 0
-
-	-- if bb[l] > 127 then -- signed negative
-	-- 	num = num - 256 ^ l
-	-- 	bb[l] = bb[l] - 128
-	-- end
-
-	for i = s, e, d do num = num + string.byte(src, i, i) * 256 ^ (i - s) end
-
-	return num
-end
-
--- float rd_flt_basic(byte f1..8)
--- @f1..4 - The 4 bytes composing a little endian float
+------------------------------------------------------------------------
+-- number readers (slow fallbacks for unusual bytecode headers)
+------------------------------------------------------------------------
 local function rd_flt_basic(f1, f2, f3, f4)
-	local sign = (-1) ^ bit.rshift(f4, 7)
-	local exp = bit.rshift(f3, 7) + bit.lshift(bit.band(f4, 0x7F), 1)
-	local frac = f1 + bit.lshift(f2, 8) + bit.lshift(bit.band(f3, 0x7F), 16)
+	local sign = (-1) ^ rshift(f4, 7)
+	local exp = rshift(f3, 7) + bit.lshift(band(f4, 0x7F), 1)
+	local frac = f1 + bit.lshift(f2, 8) + bit.lshift(band(f3, 0x7F), 16)
 	local normal = 1
-
 	if exp == 0 then
-		if frac == 0 then
-			return sign * 0
-		else
-			normal = 0
-			exp = 1
-		end
-	elseif exp == 0x7F then
-		if frac == 0 then
-			return sign * (1 / 0)
-		else
-			return sign * (0 / 0)
-		end
+		if frac == 0 then return sign * 0 else normal = 0 exp = 1 end
+	elseif exp == 0xFF then
+		if frac == 0 then return sign * (1 / 0) else return sign * (0 / 0) end
 	end
-
-	return sign * 2 ^ (exp - 127) * (1 + normal / 2 ^ 23)
+	return sign * 2 ^ (exp - 127) * (normal + frac / 2 ^ 23)
 end
 
--- double rd_dbl_basic(byte f1..8)
--- @f1..8 - The 8 bytes composing a little endian double
 local function rd_dbl_basic(f1, f2, f3, f4, f5, f6, f7, f8)
-	local sign = (-1) ^ bit.rshift(f8, 7)
-	local exp = bit.lshift(bit.band(f8, 0x7F), 4) + bit.rshift(f7, 4)
-	local frac = bit.band(f7, 0x0F) * 2 ^ 48
+	local sign = (-1) ^ rshift(f8, 7)
+	local exp = bit.lshift(band(f8, 0x7F), 4) + rshift(f7, 4)
+	local frac = band(f7, 0x0F) * 2 ^ 48
 	local normal = 1
-
-	frac = frac + (f6 * 2 ^ 40) + (f5 * 2 ^ 32) + (f4 * 2 ^ 24) + (f3 * 2 ^ 16) + (f2 * 2 ^ 8) + f1 -- help
-
+	frac = frac + (f6 * 2 ^ 40) + (f5 * 2 ^ 32) + (f4 * 2 ^ 24) + (f3 * 2 ^ 16) + (f2 * 2 ^ 8) + f1
 	if exp == 0 then
-		if frac == 0 then
-			return sign * 0
-		else
-			normal = 0
-			exp = 1
-		end
+		if frac == 0 then return sign * 0 else normal = 0 exp = 1 end
 	elseif exp == 0x7FF then
-		if frac == 0 then
-			return sign * (1 / 0)
-		else
-			return sign * (0 / 0)
-		end
+		if frac == 0 then return sign * (1 / 0) else return sign * (0 / 0) end
 	end
-
 	return sign * 2 ^ (exp - 1023) * (normal + frac / 2 ^ 52)
 end
 
--- int rd_int_le(string src, int s, int e)
--- @src - Source binary string
--- @s - Start index of a little endian integer
--- @e - End index of the integer
-local function rd_int_le(src, s, e) return rd_int_basic(src, s, e - 1, 1) end
-
--- int rd_int_be(string src, int s, int e)
--- @src - Source binary string
--- @s - Start index of a big endian integer
--- @e - End index of the integer
-local function rd_int_be(src, s, e) return rd_int_basic(src, e - 1, s, -1) end
-
--- float rd_flt_le(string src, int s)
--- @src - Source binary string
--- @s - Start index of little endian float
-local function rd_flt_le(src, s) return rd_flt_basic(string.byte(src, s, s + 3)) end
-
--- float rd_flt_be(string src, int s)
--- @src - Source binary string
--- @s - Start index of big endian float
-local function rd_flt_be(src, s)
-	local f1, f2, f3, f4 = string.byte(src, s, s + 3)
-	return rd_flt_basic(f4, f3, f2, f1)
-end
-
--- double rd_dbl_le(string src, int s)
--- @src - Source binary string
--- @s - Start index of little endian double
-local function rd_dbl_le(src, s) return rd_dbl_basic(string.byte(src, s, s + 7)) end
-
--- double rd_dbl_be(string src, int s)
--- @src - Source binary string
--- @s - Start index of big endian double
-local function rd_dbl_be(src, s)
-	local f1, f2, f3, f4, f5, f6, f7, f8 = string.byte(src, s, s + 7) -- same
-	return rd_dbl_basic(f8, f7, f6, f5, f4, f3, f2, f1)
-end
-
--- to avoid nested ifs in deserializing
-local float_types = {
-	[4] = {little = rd_flt_le, big = rd_flt_be},
-	[8] = {little = rd_dbl_le, big = rd_dbl_be},
-}
-
--- byte stm_byte(Stream S)
--- @S - Stream object to read from
-local function stm_byte(S)
-	local idx = S.index
-	local bt = string.byte(S.source, idx, idx)
-
-	S.index = idx + 1
-	return bt
-end
-
--- string stm_string(Stream S, int len)
--- @S - Stream object to read from
--- @len - Length of string being read
-local function stm_string(S, len)
-	local pos = S.index + len
-	local str = string.sub(S.source, S.index, pos - 1)
-
-	S.index = pos
-	return str
-end
-
--- string stm_lstring(Stream S)
--- @S - Stream object to read from
-local function stm_lstring(S)
-	local len = S:s_szt()
-	local str
-
-	if len ~= 0 then str = string.sub(stm_string(S, len), 1, -2) end
-
-	return str
-end
-
--- fn cst_int_rdr(string src, int len, fn func)
--- @len - Length of type for reader
--- @func - Reader callback
-local function cst_int_rdr(len, func)
-	return function(S)
-		local pos = S.index + len
-		local int = func(S.source, S.index, pos)
-		S.index = pos
-
-		return int
-	end
-end
-
--- fn cst_flt_rdr(string src, int len, fn func)
--- @len - Length of type for reader
--- @func - Reader callback
-local function cst_flt_rdr(len, func)
-	return function(S)
-		local flt = func(S.source, S.index)
-		S.index = S.index + len
-
-		return flt
-	end
-end
-
-local function stm_instructions(S)
-	local size = S:s_int()
-	local code = {}
-
-	for i = 1, size do
-		local ins = S:s_ins()
-		local op = bit.band(ins, 0x3F)
-		local args = OPCODE_T[op]
-		local mode = OPCODE_M[op]
-		local data = {value = ins, op = OPCODE_RM[op], A = bit.band(bit.rshift(ins, 6), 0xFF)}
-
-		if args == 'ABC' then
-			data.B = bit.band(bit.rshift(ins, 23), 0x1FF)
-			data.C = bit.band(bit.rshift(ins, 14), 0x1FF)
-			data.is_KB = mode.b == 'OpArgK' and data.B > 0xFF -- post process optimization
-			data.is_KC = mode.c == 'OpArgK' and data.C > 0xFF
-		elseif args == 'ABx' then
-			data.Bx = bit.band(bit.rshift(ins, 14), 0x3FFFF)
-			data.is_K = mode.b == 'OpArgK'
-		elseif args == 'AsBx' then
-			data.sBx = bit.band(bit.rshift(ins, 14), 0x3FFFF) - 131071
-		end
-
-		code[i] = data
-	end
-
-	return code
-end
-
-local function stm_constants(S)
-	local size = S:s_int()
-	local consts = {}
-
-	for i = 1, size do
-		local tt = stm_byte(S)
-		local k
-
-		if tt == 1 then
-			k = stm_byte(S) ~= 0
-		elseif tt == 3 then
-			k = S:s_num()
-		elseif tt == 4 then
-			k = stm_lstring(S)
-		end
-
-		consts[i] = k -- offset +1 during instruction decode
-	end
-
-	return consts
-end
-
-local function stm_subfuncs(S, src)
-	local size = S:s_int()
-	local sub = {}
-
-	for i = 1, size do
-		sub[i] = stm_lua_func(S, src) -- offset +1 in CLOSURE
-	end
-
-	return sub
-end
-
-local function stm_lineinfo(S)
-	local size = S:s_int()
-	local lines = {}
-
-	for i = 1, size do lines[i] = S:s_int() end
-
-	return lines
-end
-
-local function stm_locvars(S)
-	local size = S:s_int()
-	local locvars = {}
-
-	for i = 1, size do locvars[i] = {varname = stm_lstring(S), startpc = S:s_int(), endpc = S:s_int()} end
-
-	return locvars
-end
-
-local function stm_upvals(S)
-	local size = S:s_int()
-	local upvals = {}
-
-	for i = 1, size do upvals[i] = stm_lstring(S) end
-
-	return upvals
-end
-
-function stm_lua_func(S, psrc)
-	local proto = {}
-	local src = stm_lstring(S) or psrc -- source is propagated
-
-	proto.source = src -- source name
-
-	S:s_int() -- line defined
-	S:s_int() -- last line defined
-
-	proto.numupvals = stm_byte(S) -- num upvalues
-	proto.numparams = stm_byte(S) -- num params
-
-	stm_byte(S) -- vararg flag
-	stm_byte(S) -- max stack size
-
-	proto.code = stm_instructions(S)
-	proto.const = stm_constants(S)
-	proto.subs = stm_subfuncs(S, src)
-	proto.lines = stm_lineinfo(S)
-
-	stm_locvars(S)
-	stm_upvals(S)
-
-	-- post process optimization
-	for _, v in ipairs(proto.code) do
-		if v.is_K then
-			v.const = proto.const[v.Bx + 1] -- offset for 1 based index
-		else
-			if v.is_KB then v.const_B = proto.const[v.B - 0xFF] end
-
-			if v.is_KC then v.const_C = proto.const[v.C - 0xFF] end
-		end
-	end
-
-	return proto
-end
-
-function stm_lua_bytecode(src)
-	-- func reader
-	local rdr_func
-
-	-- header flags
-	local little
-	local size_int
-	local size_szt
-	local size_ins
-	local size_num
-	local flag_int
-
-	-- stream object
-	local stream = {
-		-- data
-		index = 1,
-		source = src,
-	}
-
-	assert(stm_string(stream, 4) == '\27Lua', 'invalid Lua signature')
-	assert(stm_byte(stream) == 0x51, 'invalid Lua version')
-	assert(stm_byte(stream) == 0, 'invalid Lua format')
-
-	little = stm_byte(stream) ~= 0
-	size_int = stm_byte(stream)
-	size_szt = stm_byte(stream)
-	size_ins = stm_byte(stream)
-	size_num = stm_byte(stream)
-	flag_int = stm_byte(stream) ~= 0
-
-	rdr_func = little and rd_int_le or rd_int_be
-	stream.s_int = cst_int_rdr(size_int, rdr_func)
-	stream.s_szt = cst_int_rdr(size_szt, rdr_func)
-	stream.s_ins = cst_int_rdr(size_ins, rdr_func)
-
-	if flag_int then
-		stream.s_num = cst_int_rdr(size_num, rdr_func)
-	elseif float_types[size_num] then
-		stream.s_num = cst_flt_rdr(size_num, float_types[size_num][little and 'little' or 'big'])
-	else
-		error('unsupported float size')
-	end
-
-	return stm_lua_func(stream, '@virtual')
-end
-
+------------------------------------------------------------------------
+-- upvalues
+------------------------------------------------------------------------
 local function close_lua_upvalues(list, index)
-	for i, uv in pairs(list) do
+	for i, uv in next, list do
 		if uv.index >= index then
-			uv.value = uv.store[uv.index] -- store value
+			uv.value = uv.store[uv.index]
 			uv.store = uv
-			uv.index = 'value' -- self reference
+			uv.index = 'value'
 			list[i] = nil
 		end
 	end
 end
 
-local function open_lua_upvalue(list, index, stack)
-	local prev = list[index]
+------------------------------------------------------------------------
+-- deserialiser
+------------------------------------------------------------------------
+function stm_lua_bytecode(src)
+	local idx = 1
 
-	if not prev then
-		prev = {index = index, store = stack}
-		list[index] = prev
+	local function rd_byte()
+		local b = sbyte(src, idx)
+		idx = idx + 1
+		return b
 	end
 
-	return prev
+	assert(ssub(src, 1, 4) == '\27Lua', 'invalid Lua signature')
+	assert(sbyte(src, 5) == 0x51, 'invalid Lua version')
+	assert(sbyte(src, 6) == 0, 'invalid Lua format')
+	local little = sbyte(src, 7) ~= 0
+	local size_int = sbyte(src, 8)
+	local size_szt = sbyte(src, 9)
+	local size_ins = sbyte(src, 10)
+	local size_num = sbyte(src, 11)
+	local flag_int = sbyte(src, 12) ~= 0
+	idx = 13
+
+	assert(size_ins == 4, 'unsupported instruction size')
+
+	-- generic unsigned reader of n bytes
+	local function rd_uint(n)
+		local num = 0
+		if little then
+			local mul = 1
+			for i = idx, idx + n - 1 do
+				num = num + sbyte(src, i) * mul
+				mul = mul * 256
+			end
+		else
+			for i = idx, idx + n - 1 do num = num * 256 + sbyte(src, i) end
+		end
+		idx = idx + n
+		return num
+	end
+
+	local rd_int, rd_szt, rd_num
+
+	if little and size_int == 4 then
+		rd_int = function()
+			local a, b, c, d = sbyte(src, idx, idx + 3)
+			idx = idx + 4
+			return a + b * 256 + c * 65536 + d * 16777216
+		end
+	else
+		rd_int = function() return rd_uint(size_int) end
+	end
+
+	if little and size_szt == 4 then rd_szt = rd_int else rd_szt = function() return rd_uint(size_szt) end end
+
+	if flag_int then
+		rd_num = function() return rd_uint(size_num) end
+	elseif size_num == 8 then
+		if sunpack then
+			local fmt = little and "<d" or ">d"
+			rd_num = function()
+				local v = sunpack(fmt, src, idx)
+				idx = idx + 8
+				return v
+			end
+		else
+			rd_num = function()
+				local f1, f2, f3, f4, f5, f6, f7, f8 = sbyte(src, idx, idx + 7)
+				idx = idx + 8
+				if little then return rd_dbl_basic(f1, f2, f3, f4, f5, f6, f7, f8) end
+				return rd_dbl_basic(f8, f7, f6, f5, f4, f3, f2, f1)
+			end
+		end
+	elseif size_num == 4 then
+		rd_num = function()
+			local f1, f2, f3, f4 = sbyte(src, idx, idx + 3)
+			idx = idx + 4
+			if little then return rd_flt_basic(f1, f2, f3, f4) end
+			return rd_flt_basic(f4, f3, f2, f1)
+		end
+	else
+		error('unsupported float size')
+	end
+
+	local function rd_lstring()
+		local len = rd_szt()
+		if len == 0 then return nil end
+		local s = ssub(src, idx, idx + len - 2)
+		idx = idx + len
+		return s
+	end
+
+	local function rd_proto(psrc)
+		local proto = {}
+		local source = rd_lstring() or psrc
+		proto.source = source
+
+		rd_int() -- line defined
+		rd_int() -- last line defined
+
+		proto.numupvals = rd_byte()
+		proto.numparams = rd_byte()
+		proto.isvararg = rd_byte() ~= 0
+		rd_byte() -- max stack size
+
+		---------------- code ----------------
+		local size = rd_int()
+		local code = table.create and table.create(size) or {}
+		local ndx = idx
+		local pend -- SETLIST with C == 0 waiting for its raw "C" word
+		for i = 1, size do
+			local b1, b2, b3, b4 = sbyte(src, ndx, ndx + 3)
+			ndx = ndx + 4
+			local ins = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+			if pend then
+				-- the word after SETLIST(C=0) is the real C value, not an instruction
+				pend.C = ins
+				pend.skip = true
+				code[i] = {op = M_MOVE, A = 0, B = 0}
+				pend = nil
+			else
+				local op = b1 % 64
+				local fmt = OPCODE_F[op]
+				local A = band(rshift(ins, 6), 0xFF)
+				local dop = OPCODE_RM[op]
+				if fmt == 1 then
+					local C = band(rshift(ins, 14), 0x1FF)
+					local v = {op = dop, A = A, B = band(rshift(ins, 23), 0x1FF), C = C}
+					code[i] = v
+					if dop == D_SETLIST and C == 0 then pend = v end
+				elseif fmt == 2 then
+					code[i] = {op = dop, A = A, Bx = band(rshift(ins, 14), 0x3FFFF)}
+				else
+					code[i] = {op = dop, A = A, sBx = band(rshift(ins, 14), 0x3FFFF) - 131071}
+				end
+			end
+			if i % 4096 == 0 then slice() end
+		end
+		idx = ndx
+		proto.code = code
+
+		---------------- constants ----------------
+		local nk = rd_int()
+		local consts = {}
+		for i = 1, nk do
+			local tt = rd_byte()
+			local k
+			if tt == 1 then
+				k = rd_byte() ~= 0
+			elseif tt == 3 then
+				k = rd_num()
+			elseif tt == 4 then
+				k = rd_lstring()
+			end
+			consts[i] = k
+			if i % 4096 == 0 then slice() end
+		end
+		proto.const = consts
+
+		---------------- sub functions ----------------
+		local np = rd_int()
+		local subs = {}
+		for i = 1, np do subs[i] = rd_proto(source) end
+		proto.subs = subs
+
+		---------------- debug info ----------------
+		local nl = rd_int()
+		if TRACE then
+			local lines = {}
+			for i = 1, nl do lines[i] = rd_int() end
+			proto.lines = lines
+		else
+			idx = idx + nl * size_int
+		end
+		local nv = rd_int()
+		for i = 1, nv do
+			local len = rd_szt()
+			idx = idx + len + size_int * 2
+		end
+		local nu = rd_int()
+		for i = 1, nu do
+			local len = rd_szt()
+			idx = idx + len
+		end
+
+		---------------- post process ----------------
+		-- constant lookup table, reachable through the stack's __index (RK operands)
+		local kidx = {}
+		for i = 1, nk < 256 and nk or 256 do kidx[255 + i] = consts[i] end
+		proto.kmt = {__index = kidx}
+
+		for i = 1, size do
+			local v = code[i]
+			local op = v.op
+			if op == D_LOADK then
+				v.k = consts[v.Bx + 1]
+			elseif op == D_GETGLOBAL or op == D_SETGLOBAL then
+				v.k = consts[v.Bx + 1]
+			elseif op == D_JMP or op == D_FORLOOP or op == D_FORPREP then
+				v.tgt = i + 1 + v.sBx
+			elseif op == D_EQ or op == D_LT or op == D_LE then
+				v.cond = v.A ~= 0
+				v.tgt = i + 2 + code[i + 1].sBx
+			elseif op == D_TEST or op == D_TESTSET then
+				v.cond = v.C ~= 0
+				v.tgt = i + 2 + code[i + 1].sBx
+			elseif op == D_TFORLOOP then
+				v.tgt = i + 2 + code[i + 1].sBx
+			elseif op == D_CLOSURE then
+				local sub = subs[v.Bx + 1]
+				local nups = sub.numupvals
+				v.sub = sub
+				v.nups = nups
+				if nups ~= 0 then
+					local mv, ub = {}, {}
+					for j = 1, nups do
+						local ps = code[i + j]
+						mv[j] = ps.op == M_MOVE
+						ub[j] = ps.B
+					end
+					v.mv, v.ub = mv, ub
+				end
+			end
+			if i % 8192 == 0 then slice() end
+		end
+
+		return proto
+	end
+
+	return rd_proto('@virtual')
 end
 
-local function wrap_lua_variadic(...) return select('#', ...), {...} end
+------------------------------------------------------------------------
+-- error rewriting (only used when TraceErrors is on)
+------------------------------------------------------------------------
+local lastAnnotated
 
-local function on_lua_error(exst, err)
-	local src = exst.source
-	local line = exst.lines[exst.pc - 1]
-	local psrc, pline, pmsg = string.match(err or '', '^(.-):(%d+):%s+(.+)')
-	local fmt = '%s:%i: [%s:%i] %s'
-
-	line = line or '0'
-	psrc = psrc or '?'
-	pline = pline or '0'
-	pmsg = pmsg or err or ''
-
-	error(string.format(fmt, src, line, psrc, pline, pmsg), 0)
+local function on_lua_error(proto, pc, err)
+	if type(err) ~= "string" or err == lastAnnotated then error(err, 0) end
+	local line = proto.lines and proto.lines[pc] or 0
+	local psrc, pline, pmsg = smatch(err, '^(.-):(%d+):%s+(.+)')
+	local msg = sformat('%s:%i: [%s:%i] %s', proto.source or '?', line, psrc or '?', pline or 0, pmsg or err)
+	lastAnnotated = msg
+	error(msg, 0)
 end
 
-local function exec_lua_func(exst)
-	-- localize for easy lookup
-	local code = exst.code
-	local subs = exst.subs
-	local env = exst.env
-	local upvs = exst.upvals
-	local vargs = exst.varargs
+local function finish(proto, stack, ok, ...)
+	if ok then return ... end
+	return on_lua_error(proto, stack.pc or 1, (...))
+end
 
-	-- state variables
+------------------------------------------------------------------------
+-- interpreter loop (generated: fast copy and pc-tracking copy)
+------------------------------------------------------------------------
+local function run_fast(code, subs, env, upvs, stack, vargs, vo, vn)
 	local stktop = -1
-	local openupvs = {}
-	local stack = exst.stack
-	local pc = exst.pc
+	local openupvs
+	local pc = 1
 
 	while true do
 		local inst = code[pc]
-		local op = inst.op
 		pc = pc + 1
+		local op = inst.op
 
-		if op < 18 then
-			if op < 8 then
+		if op < 12 then
+			if op < 5 then
 				if op < 3 then
-					if op < 1 then
-						--[[LOADNIL]]
-						for i = inst.A, inst.B do stack[i] = nil end
-					elseif op > 1 then
-						--[[GETUPVAL]]
+					if op < 2 then
+						if op < 1 then
+							for i = inst.A, inst.B do stack[i] = nil end
+						else
+							stack[inst.A] = stack[inst.B] + stack[inst.C]
+						end
+					else
 						local uv = upvs[inst.B]
-
 						stack[inst.A] = uv.store[uv.index]
-					else
-						--[[ADD]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs + rhs
-					end
-				elseif op > 3 then
-					if op < 6 then
-						if op > 4 then
-							--[[SELF]]
-							local A = inst.A
-							local B = inst.B
-							local index
-
-							if inst.is_KC then
-								index = inst.const_C
-							else
-								index = stack[inst.C]
-							end
-
-							stack[A + 1] = stack[B]
-							stack[A] = stack[B][index]
-						else
-						    --[[GETGLOBAL]]
-						    stack[inst.A] = env[inst.const]
-						end
-					elseif op > 6 then
-						--[[GETTABLE]]
-						local index
-
-						if inst.is_KC then
-							index = inst.const_C
-						else
-							index = stack[inst.C]
-						end
-
-						stack[inst.A] = stack[inst.B][index]
-					else
-						--[[SUB]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs - rhs
-					end
-				else --[[MOVE]]
-					stack[inst.A] = stack[inst.B]
-				end
-			elseif op > 8 then
-				if op < 13 then
-					if op < 10 then
-						--[[SETGLOBAL]]
-						env[inst.const] = stack[inst.A]
-					elseif op > 10 then
-						if op < 12 then
-							--[[CALL]]
-							local A = inst.A
-							local B = inst.B
-							local C = inst.C
-							local params
-							local sz_vals, l_vals
-
-							if B == 0 then
-								params = stktop - A
-							else
-								params = B - 1
-							end
-
-							sz_vals, l_vals = wrap_lua_variadic(stack[A](unpack(stack, A + 1, A + params)))
-
-							if C == 0 then
-								stktop = A + sz_vals - 1
-							else
-								sz_vals = C - 1
-							end
-
-							for i = 1, sz_vals do stack[A + i - 1] = l_vals[i] end
-						else
-							--[[SETUPVAL]]
-							local uv = upvs[inst.B]
-
-							uv.store[uv.index] = stack[inst.A]
-						end
-					else
-						--[[MUL]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs * rhs
-					end
-				elseif op > 13 then
-					if op < 16 then
-						if op > 14 then
-							--[[TAILCALL]]
-							local A = inst.A
-							local B = inst.B
-							local params
-
-							if B == 0 then
-								params = stktop - A
-							else
-								params = B - 1
-							end
-
-							close_lua_upvalues(openupvs, 0)
-							return wrap_lua_variadic(stack[A](unpack(stack, A + 1, A + params)))
-						else
-							--[[SETTABLE]]
-							local index, value
-
-							if inst.is_KB then
-								index = inst.const_B
-							else
-								index = stack[inst.B]
-							end
-
-							if inst.is_KC then
-								value = inst.const_C
-							else
-								value = stack[inst.C]
-							end
-
-							stack[inst.A][index] = value
-						end
-					elseif op > 16 then
-						--[[NEWTABLE]]
-						stack[inst.A] = {}
-					else
-						--[[DIV]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs / rhs
 					end
 				else
-					--[[LOADK]]
-					stack[inst.A] = inst.const
+					if op < 4 then
+						stack[inst.A] = stack[inst.B]
+					else
+						stack[inst.A] = env[inst.k]
+					end
 				end
 			else
-				--[[FORLOOP]]
-				local A = inst.A
-				local step = stack[A + 2]
-				local index = stack[A] + step
-				local limit = stack[A + 1]
-				local loops
-
-				if step >= 0 then
-					loops = index <= limit
-				else
-					loops = index >= limit
-				end
-
-				if loops then
-					stack[inst.A] = index
-					stack[inst.A + 3] = index
-					pc = pc + inst.sBx
-				end
-			end
-		elseif op > 18 then
-			if op < 28 then
-				if op < 23 then
-					if op < 20 then
-						--[[LEN]]
-						stack[inst.A] = #stack[inst.B]
-					elseif op > 20 then
-						if op < 22 then
-							--[[RETURN]]
+				if op < 8 then
+					if op < 7 then
+						if op < 6 then
 							local A = inst.A
-							local B = inst.B
-							local vals = {}
-							local size
-
-							if B == 0 then
-								size = stktop - A + 1
-							else
-								size = B - 1
-							end
-
-							for i = 1, size do vals[i] = stack[A + i - 1] end
-
-							close_lua_upvalues(openupvs, 0)
-							return size, vals
+							local obj = stack[inst.B]
+							stack[A + 1] = obj
+							stack[A] = obj[stack[inst.C]]
 						else
-							--[[CONCAT]]
-							local str = stack[inst.B]
-
-							for i = inst.B + 1, inst.C do str = str .. stack[i] end
-
-							stack[inst.A] = str
+							stack[inst.A] = stack[inst.B] - stack[inst.C]
 						end
 					else
-						--[[MOD]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs % rhs
-					end
-				elseif op > 23 then
-					if op < 26 then
-						if op > 24 then
-							--[[CLOSE]]
-							close_lua_upvalues(openupvs, inst.A)
-						else
-							--[[EQ]]
-							local lhs, rhs
-
-							if inst.is_KB then
-								lhs = inst.const_B
-							else
-								lhs = stack[inst.B]
-							end
-
-							if inst.is_KC then
-								rhs = inst.const_C
-							else
-								rhs = stack[inst.C]
-							end
-
-							if (lhs == rhs) == (inst.A ~= 0) then pc = pc + code[pc].sBx end
-
-							pc = pc + 1
-						end
-					elseif op > 26 then
-						--[[LT]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						if (lhs < rhs) == (inst.A ~= 0) then pc = pc + code[pc].sBx end
-
-						pc = pc + 1
-					else
-						--[[POW]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						stack[inst.A] = lhs ^ rhs
+						stack[inst.A] = stack[inst.B][stack[inst.C]]
 					end
 				else
-					--[[LOADBOOL]]
-					stack[inst.A] = inst.B ~= 0
-
-					if inst.C ~= 0 then pc = pc + 1 end
-				end
-			elseif op > 28 then
-				if op < 33 then
-					if op < 30 then
-						--[[LE]]
-						local lhs, rhs
-
-						if inst.is_KB then
-							lhs = inst.const_B
-						else
-							lhs = stack[inst.B]
-						end
-
-						if inst.is_KC then
-							rhs = inst.const_C
-						else
-							rhs = stack[inst.C]
-						end
-
-						if (lhs <= rhs) == (inst.A ~= 0) then pc = pc + code[pc].sBx end
-
-						pc = pc + 1
-					elseif op > 30 then
-						if op < 32 then
-							--[[CLOSURE]]
-							local sub = subs[inst.Bx + 1] -- offset for 1 based index
-							local nups = sub.numupvals
-							local uvlist
-
-							if nups ~= 0 then
-								uvlist = {}
-
-								for i = 1, nups do
-									local pseudo = code[pc + i - 1]
-
-									if pseudo.op == OPCODE_RM[0] then -- @MOVE
-										uvlist[i - 1] = open_lua_upvalue(openupvs, pseudo.B, stack)
-									elseif pseudo.op == OPCODE_RM[4] then -- @GETUPVAL
-										uvlist[i - 1] = upvs[pseudo.B]
-									end
+					if op < 11 then
+						if op < 9 then
+							local A = inst.A
+							local step = stack[A + 2]
+							local index = stack[A] + step
+							local limit = stack[A + 1]
+							if step > 0 then
+								if index <= limit then
+									stack[A] = index
+									stack[A + 3] = index
+									pc = inst.tgt
 								end
-
-								pc = pc + nups
+							elseif limit <= index then
+								stack[A] = index
+								stack[A + 3] = index
+								pc = inst.tgt
 							end
-
-							stack[inst.A] = wrap_lua_func(sub, env, uvlist)
 						else
-							--[[TESTSET]]
-							local A = inst.A
-							local B = inst.B
-
-							if (not stack[B]) == (inst.C ~= 0) then
-								pc = pc + 1
+							if op < 10 then
+								env[inst.k] = stack[inst.A]
 							else
-								stack[A] = stack[B]
+								stack[inst.A] = stack[inst.B] * stack[inst.C]
 							end
 						end
 					else
-						--[[UNM]]
-						stack[inst.A] = -stack[inst.B]
-					end
-				elseif op > 33 then
-					if op < 36 then
-						if op > 34 then
-							--[[VARARG]]
-							local A = inst.A
-							local size = inst.B
-
-							if size == 0 then
-								size = vargs.size
-								stktop = A + size - 1
+						local A, B, C = inst.A, inst.B, inst.C
+						local f = stack[A]
+						if C == 2 then
+							if B == 2 then
+								stack[A] = f(stack[A + 1])
+							elseif B == 3 then
+								stack[A] = f(stack[A + 1], stack[A + 2])
+							elseif B == 1 then
+								stack[A] = f()
+							elseif B == 4 then
+								stack[A] = f(stack[A + 1], stack[A + 2], stack[A + 3])
+							elseif B == 0 then
+								stack[A] = f(unpack(stack, A + 1, stktop))
+							else
+								stack[A] = f(unpack(stack, A + 1, A + B - 1))
 							end
-
-							for i = 1, size do stack[A + i - 1] = vargs.list[i] end
+						elseif C == 1 then
+							if B == 2 then
+								f(stack[A + 1])
+							elseif B == 3 then
+								f(stack[A + 1], stack[A + 2])
+							elseif B == 1 then
+								f()
+							elseif B == 4 then
+								f(stack[A + 1], stack[A + 2], stack[A + 3])
+							elseif B == 0 then
+								f(unpack(stack, A + 1, stktop))
+							else
+								f(unpack(stack, A + 1, A + B - 1))
+							end
 						else
-							--[[FORPREP]]
-							local A = inst.A
-							local init, limit, step
-
-							init = assert(tonumber(stack[A]), '`for` initial value must be a number')
-							limit = assert(tonumber(stack[A + 1]), '`for` limit must be a number')
-							step = assert(tonumber(stack[A + 2]), '`for` step must be a number')
-
-							stack[A] = init - step
-							stack[A + 1] = limit
-							stack[A + 2] = step
-
-							pc = pc + inst.sBx
+							local r
+							if B == 2 then
+								r = pack(f(stack[A + 1]))
+							elseif B == 3 then
+								r = pack(f(stack[A + 1], stack[A + 2]))
+							elseif B == 1 then
+								r = pack(f())
+							elseif B == 0 then
+								r = pack(f(unpack(stack, A + 1, stktop)))
+							else
+								r = pack(f(unpack(stack, A + 1, A + B - 1)))
+							end
+							local n = r.n
+							if C == 0 then
+								stktop = A + n - 1
+							else
+								n = C - 1
+							end
+							for i = 1, n do stack[A + i - 1] = r[i] end
 						end
-					elseif op > 36 then
-						--[[SETLIST]]
-						local A = inst.A
-						local C = inst.C
-						local size = inst.B
-						local tab = stack[A]
-						local offset
-
-						if size == 0 then size = stktop - A end
-
-						if C == 0 then
-							C = inst[pc].value
-							pc = pc + 1
-						end
-
-						offset = (C - 1) * FIELDS_PER_FLUSH
-
-						for i = 1, size do tab[i + offset] = stack[A + i] end
-					else
-						--[[NOT]]
-						stack[inst.A] = not stack[inst.B]
 					end
-				else
-					--[[TEST]]
-					if (not stack[inst.A]) == (inst.C ~= 0) then pc = pc + 1 end
-				end
-			else
-				--[[TFORLOOP]]
-				local A = inst.A
-				local func = stack[A]
-				local state = stack[A + 1]
-				local index = stack[A + 2]
-				local base = A + 3
-				local vals
-				
-				-- Luau generalized iteration: bare table used directly (no pairs()/ipairs())
-				if type(func) == "table" then
-				    state = func
-				    func = next
-				    stack[A] = func
-				    stack[A + 1] = state
-				end
-				
-				stack[base + 2] = index
-				stack[base + 1] = state
-				stack[base] = func
-				
-				vals = {func(state, index)}
-				
-				for i = 1, inst.C do stack[base + i - 1] = vals[i] end
-				
-				if stack[base] ~= nil then
-				    stack[A + 2] = stack[base]
-				else
-				    pc = pc + 1
 				end
 			end
 		else
-			--[[JMP]]
-			pc = pc + inst.sBx
+			if op < 23 then
+				if op < 18 then
+					if op < 14 then
+						if op < 13 then
+							local uv = upvs[inst.B]
+							uv.store[uv.index] = stack[inst.A]
+						else
+							stack[inst.A] = inst.k
+						end
+					else
+						if op < 15 then
+							stack[inst.A][stack[inst.B]] = stack[inst.C]
+						else
+							if op < 17 then
+								if op < 16 then
+									local A, B = inst.A, inst.B
+									local f = stack[A]
+									if openupvs then close_lua_upvalues(openupvs, 0) end
+									if B == 0 then
+										return f(unpack(stack, A + 1, stktop))
+									end
+									return f(unpack(stack, A + 1, A + B - 1))
+								else
+									stack[inst.A] = stack[inst.B] / stack[inst.C]
+								end
+							else
+								stack[inst.A] = {}
+							end
+						end
+					end
+				else
+					if op < 20 then
+						if op < 19 then
+							pc = inst.tgt
+						else
+							stack[inst.A] = #stack[inst.B]
+						end
+					else
+						if op < 22 then
+							if op < 21 then
+								stack[inst.A] = stack[inst.B] % stack[inst.C]
+							else
+								local A, B = inst.A, inst.B
+								if openupvs then close_lua_upvalues(openupvs, 0) end
+								if B == 2 then
+									return stack[A]
+								elseif B == 1 then
+									return
+								elseif B == 3 then
+									return stack[A], stack[A + 1]
+								elseif B == 0 then
+									return unpack(stack, A, stktop)
+								end
+								return unpack(stack, A, A + B - 2)
+							end
+						else
+							local B, C = inst.B, inst.C
+							local str = stack[C]
+							for i = C - 1, B, -1 do str = stack[i] .. str end
+							stack[inst.A] = str
+						end
+					end
+				end
+			else
+				if op < 30 then
+					if op < 27 then
+						if op < 25 then
+							if op < 24 then
+								stack[inst.A] = inst.B ~= 0
+								if inst.C ~= 0 then pc = pc + 1 end
+							else
+								if (stack[inst.B] == stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+							end
+						else
+							if op < 26 then
+								if openupvs then close_lua_upvalues(openupvs, inst.A) end
+							else
+								stack[inst.A] = stack[inst.B] ^ stack[inst.C]
+							end
+						end
+					else
+						if op < 28 then
+							if (stack[inst.B] < stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+						else
+							if op < 29 then
+								local A = inst.A
+								local f = stack[A]
+								if type(f) == "table" then
+									local mt = getmetatable(f)
+									local iter = type(mt) == "table" and rawget(mt, "__iter")
+									if iter then
+										stack[A], stack[A + 1], stack[A + 2] = iter(f)
+										f = stack[A]
+									elseif not (type(mt) == "table" and rawget(mt, "__call")) then
+										stack[A + 1] = f
+										stack[A] = next
+										f = next
+									end
+								end
+								local C = inst.C
+								if C == 2 then
+									local k, v = f(stack[A + 1], stack[A + 2])
+									stack[A + 3] = k
+									stack[A + 4] = v
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								elseif C == 1 then
+									local k = f(stack[A + 1], stack[A + 2])
+									stack[A + 3] = k
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								else
+									local r = pack(f(stack[A + 1], stack[A + 2]))
+									for i = 1, C do stack[A + 2 + i] = r[i] end
+									local k = r[1]
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								end
+							else
+								if (stack[inst.B] <= stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+							end
+						end
+					end
+				else
+					if op < 34 then
+						if op < 33 then
+							if op < 32 then
+								if op < 31 then
+									stack[inst.A] = -stack[inst.B]
+								else
+									local sub = inst.sub
+									local nups = inst.nups
+									local uvlist
+									if nups ~= 0 then
+										uvlist = {}
+										local mv, ub = inst.mv, inst.ub
+										for j = 1, nups do
+											local B = ub[j]
+											if mv[j] then
+												if not openupvs then openupvs = {} end
+												local uv = openupvs[B]
+												if not uv then
+													uv = {index = B, store = stack}
+													openupvs[B] = uv
+												end
+												uvlist[j - 1] = uv
+											else
+												uvlist[j - 1] = upvs[B]
+											end
+										end
+										pc = pc + nups
+									end
+									stack[inst.A] = wrap_lua_func(sub, env, uvlist)
+								end
+							else
+								local B = inst.B
+								local v = stack[B]
+								if (not v) == inst.cond then
+									pc = pc + 1
+								else
+									stack[inst.A] = v
+									pc = inst.tgt
+								end
+							end
+						else
+							if (not stack[inst.A]) == inst.cond then pc = pc + 1 else pc = inst.tgt end
+						end
+					else
+						if op < 36 then
+							if op < 35 then
+								local A = inst.A
+								local init = tonumber(stack[A])
+								local limit = tonumber(stack[A + 1])
+								local step = tonumber(stack[A + 2])
+								if not init then error("'for' initial value must be a number", 0) end
+								if not limit then error("'for' limit must be a number", 0) end
+								if not step then error("'for' step must be a number", 0) end
+								stack[A] = init - step
+								stack[A + 1] = limit
+								stack[A + 2] = step
+								pc = inst.tgt
+							else
+								local A = inst.A
+								local size = inst.B
+								if size == 0 then
+									size = vn
+									stktop = A + size - 1
+								else
+									size = size - 1
+								end
+								for i = 1, size do stack[A + i - 1] = vargs[vo + i] end
+							end
+						else
+							if op < 37 then
+								stack[inst.A] = not stack[inst.B]
+							else
+								local A = inst.A
+								local size = inst.B
+								local tab = stack[A]
+								if size == 0 then size = stktop - A end
+								if inst.skip then pc = pc + 1 end
+								local offset = (inst.C - 1) * 50
+								for i = 1, size do tab[i + offset] = stack[A + i] end
+							end
+						end
+					end
+				end
+			end
 		end
-
-		exst.pc = pc
 	end
 end
 
-function wrap_lua_func(state, env, upvals)
-	local st_code = state.code
-	local st_subs = state.subs
-	local st_lines = state.lines
-	local st_source = state.source
-	local st_numparams = state.numparams
+local function run_trace(code, subs, env, upvs, stack, vargs, vo, vn)
+	local stktop = -1
+	local openupvs
+	local pc = 1
 
-	local function exec_wrap(...)
-		local stack = {}
-		local varargs = {}
-		local sizevarg = 0
-		local sz_args, l_args = wrap_lua_variadic(...)
+	while true do
+		local inst = code[pc]
+		stack.pc = pc
+		pc = pc + 1
+		local op = inst.op
 
-		local exst
-		local ok, err, vals
-
-		for i = 1, st_numparams do stack[i - 1] = l_args[i] end
-
-		if st_numparams < sz_args then
-			sizevarg = sz_args - st_numparams
-			for i = 1, sizevarg do varargs[i] = l_args[st_numparams + i] end
-		end
-
-		exst = {
-			varargs = {list = varargs, size = sizevarg},
-			code = st_code,
-			subs = st_subs,
-			lines = st_lines,
-			source = st_source,
-			env = env,
-			upvals = upvals,
-			stack = stack,
-			pc = 1,
-		}
-
-		ok, err, vals = pcall(exec_lua_func, exst, ...)
-
-		if ok then
-			return unpack(vals, 1, err)
+		if op < 12 then
+			if op < 5 then
+				if op < 3 then
+					if op < 2 then
+						if op < 1 then
+							for i = inst.A, inst.B do stack[i] = nil end
+						else
+							stack[inst.A] = stack[inst.B] + stack[inst.C]
+						end
+					else
+						local uv = upvs[inst.B]
+						stack[inst.A] = uv.store[uv.index]
+					end
+				else
+					if op < 4 then
+						stack[inst.A] = stack[inst.B]
+					else
+						stack[inst.A] = env[inst.k]
+					end
+				end
+			else
+				if op < 8 then
+					if op < 7 then
+						if op < 6 then
+							local A = inst.A
+							local obj = stack[inst.B]
+							stack[A + 1] = obj
+							stack[A] = obj[stack[inst.C]]
+						else
+							stack[inst.A] = stack[inst.B] - stack[inst.C]
+						end
+					else
+						stack[inst.A] = stack[inst.B][stack[inst.C]]
+					end
+				else
+					if op < 11 then
+						if op < 9 then
+							local A = inst.A
+							local step = stack[A + 2]
+							local index = stack[A] + step
+							local limit = stack[A + 1]
+							if step > 0 then
+								if index <= limit then
+									stack[A] = index
+									stack[A + 3] = index
+									pc = inst.tgt
+								end
+							elseif limit <= index then
+								stack[A] = index
+								stack[A + 3] = index
+								pc = inst.tgt
+							end
+						else
+							if op < 10 then
+								env[inst.k] = stack[inst.A]
+							else
+								stack[inst.A] = stack[inst.B] * stack[inst.C]
+							end
+						end
+					else
+						local A, B, C = inst.A, inst.B, inst.C
+						local f = stack[A]
+						if C == 2 then
+							if B == 2 then
+								stack[A] = f(stack[A + 1])
+							elseif B == 3 then
+								stack[A] = f(stack[A + 1], stack[A + 2])
+							elseif B == 1 then
+								stack[A] = f()
+							elseif B == 4 then
+								stack[A] = f(stack[A + 1], stack[A + 2], stack[A + 3])
+							elseif B == 0 then
+								stack[A] = f(unpack(stack, A + 1, stktop))
+							else
+								stack[A] = f(unpack(stack, A + 1, A + B - 1))
+							end
+						elseif C == 1 then
+							if B == 2 then
+								f(stack[A + 1])
+							elseif B == 3 then
+								f(stack[A + 1], stack[A + 2])
+							elseif B == 1 then
+								f()
+							elseif B == 4 then
+								f(stack[A + 1], stack[A + 2], stack[A + 3])
+							elseif B == 0 then
+								f(unpack(stack, A + 1, stktop))
+							else
+								f(unpack(stack, A + 1, A + B - 1))
+							end
+						else
+							local r
+							if B == 2 then
+								r = pack(f(stack[A + 1]))
+							elseif B == 3 then
+								r = pack(f(stack[A + 1], stack[A + 2]))
+							elseif B == 1 then
+								r = pack(f())
+							elseif B == 0 then
+								r = pack(f(unpack(stack, A + 1, stktop)))
+							else
+								r = pack(f(unpack(stack, A + 1, A + B - 1)))
+							end
+							local n = r.n
+							if C == 0 then
+								stktop = A + n - 1
+							else
+								n = C - 1
+							end
+							for i = 1, n do stack[A + i - 1] = r[i] end
+						end
+					end
+				end
+			end
 		else
-			on_lua_error(exst, err)
+			if op < 23 then
+				if op < 18 then
+					if op < 14 then
+						if op < 13 then
+							local uv = upvs[inst.B]
+							uv.store[uv.index] = stack[inst.A]
+						else
+							stack[inst.A] = inst.k
+						end
+					else
+						if op < 15 then
+							stack[inst.A][stack[inst.B]] = stack[inst.C]
+						else
+							if op < 17 then
+								if op < 16 then
+									local A, B = inst.A, inst.B
+									local f = stack[A]
+									if openupvs then close_lua_upvalues(openupvs, 0) end
+									if B == 0 then
+										return f(unpack(stack, A + 1, stktop))
+									end
+									return f(unpack(stack, A + 1, A + B - 1))
+								else
+									stack[inst.A] = stack[inst.B] / stack[inst.C]
+								end
+							else
+								stack[inst.A] = {}
+							end
+						end
+					end
+				else
+					if op < 20 then
+						if op < 19 then
+							pc = inst.tgt
+						else
+							stack[inst.A] = #stack[inst.B]
+						end
+					else
+						if op < 22 then
+							if op < 21 then
+								stack[inst.A] = stack[inst.B] % stack[inst.C]
+							else
+								local A, B = inst.A, inst.B
+								if openupvs then close_lua_upvalues(openupvs, 0) end
+								if B == 2 then
+									return stack[A]
+								elseif B == 1 then
+									return
+								elseif B == 3 then
+									return stack[A], stack[A + 1]
+								elseif B == 0 then
+									return unpack(stack, A, stktop)
+								end
+								return unpack(stack, A, A + B - 2)
+							end
+						else
+							local B, C = inst.B, inst.C
+							local str = stack[C]
+							for i = C - 1, B, -1 do str = stack[i] .. str end
+							stack[inst.A] = str
+						end
+					end
+				end
+			else
+				if op < 30 then
+					if op < 27 then
+						if op < 25 then
+							if op < 24 then
+								stack[inst.A] = inst.B ~= 0
+								if inst.C ~= 0 then pc = pc + 1 end
+							else
+								if (stack[inst.B] == stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+							end
+						else
+							if op < 26 then
+								if openupvs then close_lua_upvalues(openupvs, inst.A) end
+							else
+								stack[inst.A] = stack[inst.B] ^ stack[inst.C]
+							end
+						end
+					else
+						if op < 28 then
+							if (stack[inst.B] < stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+						else
+							if op < 29 then
+								local A = inst.A
+								local f = stack[A]
+								if type(f) == "table" then
+									local mt = getmetatable(f)
+									local iter = type(mt) == "table" and rawget(mt, "__iter")
+									if iter then
+										stack[A], stack[A + 1], stack[A + 2] = iter(f)
+										f = stack[A]
+									elseif not (type(mt) == "table" and rawget(mt, "__call")) then
+										stack[A + 1] = f
+										stack[A] = next
+										f = next
+									end
+								end
+								local C = inst.C
+								if C == 2 then
+									local k, v = f(stack[A + 1], stack[A + 2])
+									stack[A + 3] = k
+									stack[A + 4] = v
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								elseif C == 1 then
+									local k = f(stack[A + 1], stack[A + 2])
+									stack[A + 3] = k
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								else
+									local r = pack(f(stack[A + 1], stack[A + 2]))
+									for i = 1, C do stack[A + 2 + i] = r[i] end
+									local k = r[1]
+									if k ~= nil then
+										stack[A + 2] = k
+										pc = inst.tgt
+									else
+										pc = pc + 1
+									end
+								end
+							else
+								if (stack[inst.B] <= stack[inst.C]) == inst.cond then pc = inst.tgt else pc = pc + 1 end
+							end
+						end
+					end
+				else
+					if op < 34 then
+						if op < 33 then
+							if op < 32 then
+								if op < 31 then
+									stack[inst.A] = -stack[inst.B]
+								else
+									local sub = inst.sub
+									local nups = inst.nups
+									local uvlist
+									if nups ~= 0 then
+										uvlist = {}
+										local mv, ub = inst.mv, inst.ub
+										for j = 1, nups do
+											local B = ub[j]
+											if mv[j] then
+												if not openupvs then openupvs = {} end
+												local uv = openupvs[B]
+												if not uv then
+													uv = {index = B, store = stack}
+													openupvs[B] = uv
+												end
+												uvlist[j - 1] = uv
+											else
+												uvlist[j - 1] = upvs[B]
+											end
+										end
+										pc = pc + nups
+									end
+									stack[inst.A] = wrap_lua_func(sub, env, uvlist)
+								end
+							else
+								local B = inst.B
+								local v = stack[B]
+								if (not v) == inst.cond then
+									pc = pc + 1
+								else
+									stack[inst.A] = v
+									pc = inst.tgt
+								end
+							end
+						else
+							if (not stack[inst.A]) == inst.cond then pc = pc + 1 else pc = inst.tgt end
+						end
+					else
+						if op < 36 then
+							if op < 35 then
+								local A = inst.A
+								local init = tonumber(stack[A])
+								local limit = tonumber(stack[A + 1])
+								local step = tonumber(stack[A + 2])
+								if not init then error("'for' initial value must be a number", 0) end
+								if not limit then error("'for' limit must be a number", 0) end
+								if not step then error("'for' step must be a number", 0) end
+								stack[A] = init - step
+								stack[A + 1] = limit
+								stack[A + 2] = step
+								pc = inst.tgt
+							else
+								local A = inst.A
+								local size = inst.B
+								if size == 0 then
+									size = vn
+									stktop = A + size - 1
+								else
+									size = size - 1
+								end
+								for i = 1, size do stack[A + i - 1] = vargs[vo + i] end
+							end
+						else
+							if op < 37 then
+								stack[inst.A] = not stack[inst.B]
+							else
+								local A = inst.A
+								local size = inst.B
+								local tab = stack[A]
+								if size == 0 then size = stktop - A end
+								if inst.skip then pc = pc + 1 end
+								local offset = (inst.C - 1) * 50
+								for i = 1, size do tab[i + offset] = stack[A + i] end
+							end
+						end
+					end
+				end
+			end
 		end
+	end
+end
 
-		return -- explicit "return nothing"
+
+
+------------------------------------------------------------------------
+-- closure factory
+------------------------------------------------------------------------
+function wrap_lua_func(proto, env, upvals)
+	local code, subs = proto.code, proto.subs
+	local np = proto.numparams
+	local kmt = proto.kmt
+
+	if TRACE then
+		local run = run_trace
+		return function(...)
+			local stack = setmetatable({}, kmt)
+			local n = select('#', ...)
+			local args = {...}
+			for i = 1, np do stack[i - 1] = args[i] end
+			local vn = n > np and n - np or 0
+			return finish(proto, stack, pcall(run, code, subs, env, upvals, stack, args, np, vn))
+		end
 	end
 
-	return exec_wrap
+	local run = run_fast
+
+	if proto.isvararg then
+		return function(...)
+			local stack = setmetatable({}, kmt)
+			local args = {...}
+			for i = 1, np do stack[i - 1] = args[i] end
+			local n = select('#', ...)
+			return run(code, subs, env, upvals, stack, args, np, n > np and n - np or 0)
+		end
+	end
+
+	if np == 0 then
+		return function()
+			return run(code, subs, env, upvals, setmetatable({}, kmt), nil, 0, 0)
+		end
+	elseif np == 1 then
+		return function(a)
+			return run(code, subs, env, upvals, setmetatable({[0] = a}, kmt), nil, 0, 0)
+		end
+	elseif np == 2 then
+		return function(a, b)
+			return run(code, subs, env, upvals, setmetatable({[0] = a, b}, kmt), nil, 0, 0)
+		end
+	elseif np == 3 then
+		return function(a, b, c)
+			return run(code, subs, env, upvals, setmetatable({[0] = a, b, c}, kmt), nil, 0, 0)
+		end
+	end
+
+	return function(...)
+		local stack = setmetatable({}, kmt)
+		local args = {...}
+		for i = 1, np do stack[i - 1] = args[i] end
+		return run(code, subs, env, upvals, stack, nil, 0, 0)
+	end
 end
 
 return function(BCode, Env)
