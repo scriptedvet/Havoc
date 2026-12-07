@@ -14,7 +14,9 @@
 
 --[[--------------------------------------------------------------------
 -- Notes:
--- * intended to 'imitate' llex.c code; performance is not a concern
+-- * REWRITTEN for speed: position based scanner (string.find / string.byte on the whole
+--   source) instead of one-character-at-a-time with string concatenation.
+--   ls.current / luaX:nextc / luaX:save are gone; the parser never used them.
 -- * tokens are strings; code structure largely retained
 -- * deleted stuff (compared to llex.c) are noted, comments retained
 -- * nextc() returns the currently read character to simplify coding
@@ -68,16 +70,13 @@
 --
 --------------------------------------------------------------------]]
 
-local luaZ = import('/Dependencies/CodeZ.lua')
-
 local luaX = {}
 
--- FIRST_RESERVED is not required as tokens are manipulated as strings
--- TOKEN_LEN deleted; maximum length of a reserved word not needed
+local find, sub, byte, gsub, rep, concat =
+	string.find, string.sub, string.byte, string.gsub, string.rep, table.concat
 
-------------------------------------------------------------------------
--- "ORDER RESERVED" deleted; enumeration in one place: luaX.RESERVED
-------------------------------------------------------------------------
+-- time slicing hook (set by LBI.lua); no-op when absent
+local slice = (getgenv and getgenv().LBI_SLICE) or function() end
 
 -- terminal symbols denoted by reserved words: TK_AND to TK_WHILE
 -- other terminal symbols: TK_NAME to TK_EOS
@@ -121,47 +120,16 @@ TK_NUMBER <number>
 TK_STRING <string>
 TK_EOS <eof>]]
 
--- NUM_RESERVED is not required; number of reserved words
-
---[[--------------------------------------------------------------------
--- Instead of passing seminfo, the Token struct (e.g. ls.t) is passed
--- so that lexer functions can use its table element, ls.t.seminfo
---
--- SemInfo (struct no longer needed, a mixed-type value is used)
---
--- Token (struct of ls.t and ls.lookahead):
---   token  -- token symbol
---   seminfo  -- semantics information
---
--- LexState (struct of ls; ls is initialized by luaX:setinput):
---   current  -- current character (charint)
---   linenumber  -- input line counter
---   lastline  -- line of last token 'consumed'
---   t  -- current token (table: struct Token)
---   lookahead  -- look ahead token (table: struct Token)
---   fs  -- 'FuncState' is private to the parser
---   L -- LuaState
---   z  -- input stream
---   buff  -- buffer for tokens
---   source  -- current source name
---   decpoint -- locale decimal point
---   nestlevel  -- level of nested non-terminals
-----------------------------------------------------------------------]]
-
--- luaX.tokens (was luaX_tokens) is now a hash; see luaX:init
-
 luaX.MAXSRC = 80
-luaX.MAX_INT = 2147483645       -- constants from elsewhere (see above)
+luaX.MAX_INT = 2147483645
 luaX.LUA_QS = "'%s'"
 luaX.LUA_COMPAT_LSTR = 1
---luaX.MAX_SIZET = 4294967293
 
 ------------------------------------------------------------------------
 -- initialize lexer
--- * original luaX_init has code to create and register token strings
--- * luaX.tokens: TK_* -> token
--- * luaX.enums:  token -> TK_* (used in luaX:llex)
 ------------------------------------------------------------------------
+local ENUMS = {}
+
 function luaX:init()
   local tokens, enums = {}, {}
   for v in string.gmatch(self.RESERVED, "[^\n]+") do
@@ -171,12 +139,11 @@ function luaX:init()
   end
   self.tokens = tokens
   self.enums = enums
+  ENUMS = enums
 end
 
 ------------------------------------------------------------------------
--- returns a suitably-formatted chunk name or id
--- * from lobject.c, used in llex.c and ldebug.c
--- * the result, out, is returned (was first argument)
+-- returns a suitably-formatted chunk name or id (unchanged)
 ------------------------------------------------------------------------
 function luaX:chunkid(source, bufflen)
   local out
@@ -211,12 +178,6 @@ function luaX:chunkid(source, bufflen)
   return out
 end
 
---[[--------------------------------------------------------------------
--- Support functions for lexer
--- * all lexer errors eventually reaches lexerror:
-     syntaxerror -> lexerror
-----------------------------------------------------------------------]]
-
 ------------------------------------------------------------------------
 -- look up token and return keyword if found (also called by parser)
 ------------------------------------------------------------------------
@@ -233,15 +194,20 @@ end
 
 ------------------------------------------------------------------------
 -- throws a lexer error
--- * txtToken has been made local to luaX:lexerror
--- * can't communicate LUA_ERRSYNTAX, so it is unimplemented
+-- * the text of the offending lexeme is sliced lazily out of the source
+--   (ls.bufs .. ls.bufe), so big strings never get copied just in case
 ------------------------------------------------------------------------
 function luaX:lexerror(ls, msg, token)
   local function txtToken(ls, token)
     if token == "TK_NAME" or
        token == "TK_STRING" or
        token == "TK_NUMBER" then
-      return ls.buff
+      if ls.bufs then
+        local e = ls.bufe
+        if e - ls.bufs > 80 then e = ls.bufs + 80 end
+        return sub(ls.src, ls.bufs, e)
+      end
+      return ls.buff or ""
     else
       return self:token2str(ls, token)
     end
@@ -251,44 +217,16 @@ function luaX:lexerror(ls, msg, token)
   if token then
     msg = string.format("%s near "..self.LUA_QS, msg, txtToken(ls, token))
   end
-  -- luaD_throw(ls->L, LUA_ERRSYNTAX)
   error(msg)
 end
 
-------------------------------------------------------------------------
--- throws a syntax error (mainly called by parser)
--- * ls.t.token has to be set by the function calling luaX:llex
---   (see luaX:next and luaX:lookahead elsewhere in this file)
-------------------------------------------------------------------------
 function luaX:syntaxerror(ls, msg)
   self:lexerror(ls, msg, ls.t.token)
 end
 
 ------------------------------------------------------------------------
--- move on to next line
-------------------------------------------------------------------------
-function luaX:currIsNewline(ls)
-  return ls.current == "\n" or ls.current == "\r"
-end
-
-function luaX:inclinenumber(ls)
-  local old = ls.current
-  -- lua_assert(currIsNewline(ls))
-  self:nextc(ls)  -- skip '\n' or '\r'
-  if self:currIsNewline(ls) and ls.current ~= old then
-    self:nextc(ls)  -- skip '\n\r' or '\r\n'
-  end
-  ls.linenumber = ls.linenumber + 1
-  if ls.linenumber >= self.MAX_INT then
-    self:syntaxerror(ls, "chunk has too many lines")
-  end
-end
-
-------------------------------------------------------------------------
 -- initializes an input stream for lexing
--- * if ls (the lexer state) is passed as a table, then it is filled in,
---   otherwise it has to be retrieved as a return value
--- * LUA_MINBUFFER not used; buffer handling not required any more
+-- * drains the reader of the ZIO stream into a single string
 ------------------------------------------------------------------------
 function luaX:setinput(L, ls, z, source)
   if not ls then ls = {} end  -- create struct
@@ -302,33 +240,41 @@ function luaX:setinput(L, ls, z, source)
   ls.linenumber = 1
   ls.lastline = 1
   ls.source = source
-  self:nextc(ls)  -- read first char
-end
 
---[[--------------------------------------------------------------------
--- LEXICAL ANALYZER
-----------------------------------------------------------------------]]
-
-------------------------------------------------------------------------
--- checks if current character read is found in the set 'set'
-------------------------------------------------------------------------
-function luaX:check_next(ls, set)
-  if not string.find(set, ls.current, 1, 1) then
-    return false
+  local src
+  local first = z.reader()
+  if first == nil then
+    src = ""
+  else
+    local second = z.reader()
+    if second == nil then
+      src = first
+    else
+      local parts, n = {first, second}, 2
+      while true do
+        local s = z.reader()
+        if s == nil then break end
+        n = n + 1
+        parts[n] = s
+      end
+      src = concat(parts)
+    end
   end
-  self:save_and_next(ls)
-  return true
+  ls.src = src
+  ls.pos = 1
+  ls.ntok = 0
+  ls.bufs, ls.bufe = nil, nil
 end
 
 ------------------------------------------------------------------------
 -- retrieve next token, checking the lookahead buffer if necessary
--- * note that the macro next(ls) in llex.c is now luaX:nextc
--- * utilized used in lparser.c (various places)
 ------------------------------------------------------------------------
 function luaX:next(ls)
   ls.lastline = ls.linenumber
+  local nt = ls.ntok + 1
+  ls.ntok = nt
+  if nt % 2048 == 0 then slice() end
   if ls.lookahead.token ~= "TK_EOS" then  -- is there a look-ahead token?
-    -- this must be copy-by-value
     ls.t.seminfo = ls.lookahead.seminfo  -- use this one
     ls.t.token = ls.lookahead.token
     ls.lookahead.token = "TK_EOS"  -- and discharge it
@@ -337,390 +283,307 @@ function luaX:next(ls)
   end
 end
 
-------------------------------------------------------------------------
--- fill in the lookahead buffer
--- * utilized used in lparser.c:constructor
-------------------------------------------------------------------------
 function luaX:lookahead(ls)
-  -- lua_assert(ls.lookahead.token == "TK_EOS")
   ls.lookahead.token = self:llex(ls, ls.lookahead)
 end
 
 ------------------------------------------------------------------------
--- gets the next character and returns it
--- * this is the next() macro in llex.c; see notes at the beginning
-------------------------------------------------------------------------
-function luaX:nextc(ls)
-  local c = luaZ:zgetc(ls.z)
-  ls.current = c
-  return c
-end
-
-------------------------------------------------------------------------
--- saves the given character into the token buffer
--- * buffer handling code removed, not used in this implementation
--- * test for maximum token buffer length not used, makes things faster
-------------------------------------------------------------------------
-
-function luaX:save(ls, c)
-  local buff = ls.buff
-  -- if you want to use this, please uncomment luaX.MAX_SIZET further up
-  --if #buff > self.MAX_SIZET then
-  --  self:lexerror(ls, "lexical element too long")
-  --end
-  ls.buff = buff..c
-end
-
-------------------------------------------------------------------------
--- save current character into token buffer, grabs next character
--- * like luaX:nextc, returns the character read for convenience
-------------------------------------------------------------------------
-function luaX:save_and_next(ls)
-  self:save(ls, ls.current)
-  return self:nextc(ls)
-end
-
-------------------------------------------------------------------------
--- LUA_NUMBER
--- * luaX:read_numeral is the main lexer function to read a number
--- * luaX:str2d, luaX:buffreplace, luaX:trydecpoint are support functions
-------------------------------------------------------------------------
-
-------------------------------------------------------------------------
--- string to number converter (was luaO_str2d from lobject.c)
--- * returns the number, nil if fails (originally returns a boolean)
--- * conversion function originally lua_str2number(s,p), a macro which
---   maps to the strtod() function by default (from luaconf.h)
+-- string to number converter
 ------------------------------------------------------------------------
 function luaX:str2d(s)
   local result = tonumber(s)
   if result then return result end
-  -- conversion failed
-  if string.lower(string.sub(s, 1, 2)) == "0x" then  -- maybe an hexadecimal constant?
+  if string.lower(string.sub(s, 1, 2)) == "0x" then
     result = tonumber(s, 16)
-    if result then return result end  -- most common case
-    -- Was: invalid trailing characters?
-    -- In C, this function then skips over trailing spaces.
-    -- true is returned if nothing else is found except for spaces.
-    -- If there is still something else, then it returns a false.
-    -- All this is not necessary using Lua's tonumber.
+    if result then return result end
   end
   return nil
 end
 
-------------------------------------------------------------------------
--- single-character replacement, for locale-aware decimal points
-------------------------------------------------------------------------
-function luaX:buffreplace(ls, from, to)
-  local result, buff = "", ls.buff
-  for p = 1, #buff do
-    local c = string.sub(buff, p, p)
-    if c == from then c = to end
-    result = result..c
-  end
-  ls.buff = result
+--[[--------------------------------------------------------------------
+-- LEXICAL ANALYZER
+----------------------------------------------------------------------]]
+
+-- byte classes: 1 = blank, 2 = newline, 3 = name start, 4 = digit
+local CLS = {}
+for i = 0, 255 do CLS[i] = 0 end
+for _, b in ipairs({32, 9, 11, 12}) do CLS[b] = 1 end
+CLS[10] = 2; CLS[13] = 2
+for i = 65, 90 do CLS[i] = 3 end
+for i = 97, 122 do CLS[i] = 3 end
+CLS[95] = 3
+for i = 48, 57 do CLS[i] = 4 end
+
+local CHAR = {}
+for i = 0, 255 do CHAR[i] = string.char(i) end
+
+-- bytes that need more than "return the character itself"
+local SPECIAL = {}
+for _, ch in ipairs({'-', '+', '*', '/', '%', '^', '[', '=', '<', '>', '~', '"', "'", '.'}) do
+  SPECIAL[byte(ch)] = true
 end
 
+local COMPOUND = {[43] = "TK_ADDEQ", [42] = "TK_MULEQ", [47] = "TK_DIVEQ", [37] = "TK_MODEQ", [94] = "TK_POWEQ"}
+local ESCAPES = {[97] = "\a", [98] = "\b", [102] = "\f", [110] = "\n", [114] = "\r", [116] = "\t", [118] = "\v"}
+
 ------------------------------------------------------------------------
--- Attempt to convert a number by translating '.' decimal points to
--- the decimal point character used by the current locale. This is not
--- needed in Yueliang as Lua's tonumber() is already locale-aware.
--- Instead, the code is here in case the user implements localeconv().
+-- numbers: [0-9.]+ then optional [Ee][+-]? then [%w_]*  (same lexeme as llex.c)
 ------------------------------------------------------------------------
-function luaX:trydecpoint(ls, Token)
-  -- format error: try to update decimal point separator
-  local old = ls.decpoint
-  -- translate the following to Lua if you implement localeconv():
-  -- struct lconv *cv = localeconv();
-  -- ls->decpoint = (cv ? cv->decimal_point[0] : '.');
-  self:buffreplace(ls, old, ls.decpoint)  -- try updated decimal separator
-  local seminfo = self:str2d(ls.buff)
-  Token.seminfo = seminfo
+local function read_numeral(ls, Token, s)
+  local src = ls.src
+  local _, e = find(src, "^[%d%.]+", s)
+  local nxt = e + 1
+  local c = byte(src, nxt)
+  if c == 69 or c == 101 then  -- 'E' or 'e'
+    nxt = nxt + 1
+    c = byte(src, nxt)
+    if c == 43 or c == 45 then nxt = nxt + 1 end
+  end
+  local _, e2 = find(src, "^[%w_]*", nxt)
+  ls.bufs, ls.bufe = s, e2
+  ls.pos = e2 + 1
+  local seminfo = luaX:str2d(sub(src, s, e2))
   if not seminfo then
-    -- format error with correct decimal point: no more options
-    self:buffreplace(ls, ls.decpoint, ".")  -- undo change (for error message)
-    self:lexerror(ls, "malformed number", "TK_NUMBER")
+    luaX:lexerror(ls, "malformed number", "TK_NUMBER")
   end
-end
-
-------------------------------------------------------------------------
--- main number conversion function
--- * "^%w$" needed in the scan in order to detect "EOZ"
-------------------------------------------------------------------------
-function luaX:read_numeral(ls, Token)
-  -- lua_assert(string.find(ls.current, "%d"))
-  repeat
-    self:save_and_next(ls)
-  until string.find(ls.current, "%D") and ls.current ~= "."
-  if self:check_next(ls, "Ee") then  -- 'E'?
-    self:check_next(ls, "+-")  -- optional exponent sign
-  end
-  while string.find(ls.current, "^%w$") or ls.current == "_" do
-    self:save_and_next(ls)
-  end
-  self:buffreplace(ls, ".", ls.decpoint)  -- follow locale for decimal point
-  local seminfo = self:str2d(ls.buff)
   Token.seminfo = seminfo
-  if not seminfo then  -- format error?
-    self:trydecpoint(ls, Token) -- try to update decimal point separator
-  end
 end
 
 ------------------------------------------------------------------------
--- count separators ("=") in a long string delimiter
--- * used by luaX:read_long_string
+-- quoted strings
 ------------------------------------------------------------------------
-function luaX:skip_sep(ls)
-  local count = 0
-  local s = ls.current
-  -- lua_assert(s == "[" or s == "]")
-  self:save_and_next(ls)
-  while ls.current == "=" do
-    self:save_and_next(ls)
-    count = count + 1
-  end
-  return (ls.current == s) and count or (-count) - 1
-end
-
-------------------------------------------------------------------------
--- reads a long string or long comment
-------------------------------------------------------------------------
-function luaX:read_long_string(ls, Token, sep)
-  local cont = 0
-  self:save_and_next(ls)  -- skip 2nd '['
-  if self:currIsNewline(ls) then  -- string starts with a newline?
-    self:inclinenumber(ls)  -- skip it
-  end
+local function read_string(ls, Token, s, del)
+  local src = ls.src
+  local pat = (del == 34) and '[\\\n\r"]' or "[\\\n\r']"
+  local pos = s + 1
+  local start = pos
+  local parts, np
   while true do
-    local c = ls.current
-    if c == "EOZ" then
-      self:lexerror(ls, Token and "unfinished long string" or
-                    "unfinished long comment", "TK_EOS")
-    elseif c == "[" then
-      --# compatibility code start
-      if self.LUA_COMPAT_LSTR then
-        if self:skip_sep(ls) == sep then
-          self:save_and_next(ls)  -- skip 2nd '['
-          cont = cont + 1
-          --# compatibility code start
-          if self.LUA_COMPAT_LSTR == 1 then
-            if sep == 0 then
-              self:lexerror(ls, "nesting of [[...]] is deprecated", "[")
-            end
-          end
-          --# compatibility code end
-        end
-      end
-      --# compatibility code end
-    elseif c == "]" then
-      if self:skip_sep(ls) == sep then
-        self:save_and_next(ls)  -- skip 2nd ']'
-        --# compatibility code start
-        if self.LUA_COMPAT_LSTR and self.LUA_COMPAT_LSTR == 2 then
-          cont = cont - 1
-          if sep == 0 and cont >= 0 then break end
-        end
-        --# compatibility code end
-        break
-      end
-    elseif self:currIsNewline(ls) then
-      self:save(ls, "\n")
-      self:inclinenumber(ls)
-      if not Token then ls.buff = "" end -- avoid wasting space
-    else  -- default
-      if Token then
-        self:save_and_next(ls)
+    local i = find(src, pat, pos)
+    if not i then
+      ls.bufs, ls.bufe = s, #src
+      ls.pos = #src + 1
+      luaX:lexerror(ls, "unfinished string", "TK_EOS")
+    end
+    local ch = byte(src, i)
+    if ch == del then
+      local str
+      if parts then
+        np = np + 1
+        parts[np] = sub(src, start, i - 1)
+        str = concat(parts)
       else
-        self:nextc(ls)
+        str = sub(src, start, i - 1)
       end
-    end--if c
-  end--while
-  if Token then
-    local p = 3 + sep
-    Token.seminfo = string.sub(ls.buff, p, -p)
+      ls.bufs, ls.bufe = s, i
+      ls.pos = i + 1
+      Token.seminfo = str
+      return
+    elseif ch == 92 then  -- backslash
+      if not parts then parts, np = {}, 0 end
+      np = np + 1
+      parts[np] = sub(src, start, i - 1)
+      local e = byte(src, i + 1)
+      if e == nil then
+        ls.bufs, ls.bufe = s, #src
+        ls.pos = #src + 1
+        luaX:lexerror(ls, "unfinished string", "TK_EOS")
+      elseif e == 10 or e == 13 then  -- escaped newline
+        np = np + 1
+        parts[np] = "\n"
+        local e2 = byte(src, i + 2)
+        if (e2 == 10 or e2 == 13) and e2 ~= e then pos = i + 3 else pos = i + 2 end
+        ls.linenumber = ls.linenumber + 1
+      else
+        local m = ESCAPES[e]
+        if m then
+          np = np + 1
+          parts[np] = m
+          pos = i + 2
+        elseif CLS[e] ~= 4 then  -- handles \\, \", \', and \?
+          np = np + 1
+          parts[np] = CHAR[e]
+          pos = i + 2
+        else  -- \ddd
+          local _, de = find(src, "^%d%d?%d?", i + 1)
+          local v = tonumber(sub(src, i + 1, de))
+          if v > 255 then
+            ls.bufs, ls.bufe = s, de
+            ls.pos = de + 1
+            luaX:lexerror(ls, "escape sequence too large", "TK_STRING")
+          end
+          np = np + 1
+          parts[np] = CHAR[v]
+          pos = de + 1
+        end
+      end
+      start = pos
+    else  -- raw newline inside a quoted string
+      ls.bufs, ls.bufe = s, i
+      ls.pos = i
+      luaX:lexerror(ls, "unfinished string", "TK_STRING")
+    end
   end
 end
 
 ------------------------------------------------------------------------
--- reads a string
--- * has been restructured significantly compared to the original C code
+-- long strings / long comments; returns the position after the closer
+-- * Token == nil means "comment"
 ------------------------------------------------------------------------
-
-function luaX:read_string(ls, del, Token)
-  self:save_and_next(ls)
-  while ls.current ~= del do
-    local c = ls.current
-    if c == "EOZ" then
-      self:lexerror(ls, "unfinished string", "TK_EOS")
-    elseif self:currIsNewline(ls) then
-      self:lexerror(ls, "unfinished string", "TK_STRING")
-    elseif c == "\\" then
-      c = self:nextc(ls)  -- do not save the '\'
-      if self:currIsNewline(ls) then  -- go through
-        self:save(ls, "\n")
-        self:inclinenumber(ls)
-      elseif c ~= "EOZ" then -- will raise an error next loop
-        -- escapes handling greatly simplified here:
-        local i = string.find("abfnrtv", c, 1, 1)
-        if i then
-          self:save(ls, string.sub("\a\b\f\n\r\t\v", i, i))
-          self:nextc(ls)
-        elseif not string.find(c, "%d") then
-          self:save_and_next(ls)  -- handles \\, \", \', and \?
-        else  -- \xxx
-          c, i = 0, 0
-          repeat
-            c = 10 * c + ls.current
-            self:nextc(ls)
-            i = i + 1
-          until i >= 3 or not string.find(ls.current, "%d")
-          if c > 255 then  -- UCHAR_MAX
-            self:lexerror(ls, "escape sequence too large", "TK_STRING")
-          end
-          self:save(ls, string.char(c))
-        end
-      end
-    else
-      self:save_and_next(ls)
-    end--if c
-  end--while
-  self:save_and_next(ls)  -- skip delimiter
-  Token.seminfo = string.sub(ls.buff, 2, -2)
+local function read_long(ls, Token, startpos, b, sep)
+  local src = ls.src
+  local c1 = byte(src, b)
+  if c1 == 10 or c1 == 13 then  -- string starts with a newline: skip it
+    local c2 = byte(src, b + 1)
+    if (c2 == 10 or c2 == 13) and c2 ~= c1 then b = b + 2 else b = b + 1 end
+    ls.linenumber = ls.linenumber + 1
+  end
+  local cs, ce = find(src, "]" .. rep("=", sep) .. "]", b, true)
+  if not cs then
+    local _, nl = gsub(sub(src, b), "[\r\n]+", "")
+    ls.linenumber = ls.linenumber + nl
+    ls.bufs, ls.bufe = startpos, startpos
+    ls.pos = #src + 1
+    luaX:lexerror(ls, Token and "unfinished long string" or "unfinished long comment", "TK_EOS")
+  end
+  local body = sub(src, b, cs - 1)
+  --# compatibility code: nested [[ ]] is an error in Lua 5.1
+  if sep == 0 and luaX.LUA_COMPAT_LSTR == 1 and find(body, "[[", 1, true) then
+    ls.pos = cs
+    luaX:lexerror(ls, "nesting of [[...]] is deprecated", "[")
+  end
+  if find(body, "[\r\n]") then
+    if find(body, "\r", 1, true) then
+      body = gsub(body, "\r\n", "\n")
+      body = gsub(body, "\n\r", "\n")
+      body = gsub(body, "\r", "\n")
+    end
+    local _, nl = gsub(body, "\n", "")
+    ls.linenumber = ls.linenumber + nl
+  end
+  if Token then
+    Token.seminfo = body
+    ls.bufs, ls.bufe = startpos, ce
+  end
+  return ce + 1
 end
 
 ------------------------------------------------------------------------
 -- main lexer function
 ------------------------------------------------------------------------
 function luaX:llex(ls, Token)
-  ls.buff = ""
+  local src, pos = ls.src, ls.pos
   while true do
-    local c = ls.current
+    local c = byte(src, pos)
+    if c == nil then
+      ls.pos = pos
+      return "TK_EOS"
+    end
+    local cls = CLS[c]
+    if cls == 3 then  -- identifier or reserved word
+      local _, e = find(src, "^[_%w]*", pos + 1)
+      local ts = sub(src, pos, e)
+      ls.bufs, ls.bufe = pos, e
+      ls.pos = e + 1
+      local tok = ENUMS[ts]
+      if tok then return tok end  -- reserved word?
+      Token.seminfo = ts
+      return "TK_NAME"
+    elseif cls == 1 then  -- blanks
+      local _, e = find(src, "^[ \t\v\f]+", pos)
+      pos = e + 1
+    elseif cls == 2 then  -- newline: \n, \r, \r\n or \n\r
+      local c2 = byte(src, pos + 1)
+      if (c2 == 10 or c2 == 13) and c2 ~= c then pos = pos + 2 else pos = pos + 1 end
+      ls.linenumber = ls.linenumber + 1
+    elseif cls == 4 then
+      read_numeral(ls, Token, pos)
+      return "TK_NUMBER"
+    elseif not SPECIAL[c] then
+      ls.pos = pos + 1
+      return CHAR[c]
     ----------------------------------------------------------------
-    if self:currIsNewline(ls) then
-      self:inclinenumber(ls)
-    ----------------------------------------------------------------
-    elseif c == "-" then
-      c = self:nextc(ls)
-      if c == "=" then self:nextc(ls); return "TK_SUBEQ" end
-      if c ~= "-" then return "-" end
-      -- else is a comment
-      local sep = -1
-      if self:nextc(ls) == '[' then
-        sep = self:skip_sep(ls)
-        ls.buff = ""  -- 'skip_sep' may dirty the buffer
+    elseif c == 45 then  -- '-'
+      local c2 = byte(src, pos + 1)
+      if c2 == 61 then
+        ls.pos = pos + 2
+        return "TK_SUBEQ"
+      elseif c2 ~= 45 then
+        ls.pos = pos + 1
+        return "-"
       end
-      if sep >= 0 then
-        self:read_long_string(ls, nil, sep)  -- long comment
-        ls.buff = ""
-      else  -- else short comment
-        while not self:currIsNewline(ls) and ls.current ~= "EOZ" do
-          self:nextc(ls)
-        end
+      -- comment
+      local s1, e1, eqs = find(src, "^%[(=*)%[", pos + 2)
+      if s1 then  -- long comment
+        pos = read_long(ls, nil, pos, e1 + 1, #eqs)
+      else  -- short comment
+        local nl = find(src, "[\r\n]", pos + 2)
+        pos = nl or (#src + 1)
       end
     ----------------------------------------------------------------
-    elseif c == "+" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "+"
-      else self:nextc(ls); return "TK_ADDEQ" end
+    elseif COMPOUND[c] then  -- + * / % ^
+      if byte(src, pos + 1) == 61 then
+        ls.pos = pos + 2
+        return COMPOUND[c]
+      end
+      ls.pos = pos + 1
+      return CHAR[c]
     ----------------------------------------------------------------
-    elseif c == "*" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "*"
-      else self:nextc(ls); return "TK_MULEQ" end
-    ----------------------------------------------------------------
-    elseif c == "/" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "/"
-      else self:nextc(ls); return "TK_DIVEQ" end
-    ----------------------------------------------------------------
-    elseif c == "%" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "%"
-      else self:nextc(ls); return "TK_MODEQ" end
-    ----------------------------------------------------------------
-    elseif c == "^" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "^"
-      else self:nextc(ls); return "TK_POWEQ" end
-    ----------------------------------------------------------------
-    elseif c == "[" then
-      local sep = self:skip_sep(ls)
-      if sep >= 0 then
-        self:read_long_string(ls, Token, sep)
+    elseif c == 91 then  -- '['
+      local s1, e1, eqs = find(src, "^%[(=*)%[", pos)
+      if s1 then
+        ls.pos = read_long(ls, Token, pos, e1 + 1, #eqs)
         return "TK_STRING"
-      elseif sep == -1 then
-        return "["
-      else
-        self:lexerror(ls, "invalid long string delimiter", "TK_STRING")
+      elseif byte(src, pos + 1) == 61 then
+        ls.bufs, ls.bufe = pos, pos + 1
+        ls.pos = pos + 1
+        luaX:lexerror(ls, "invalid long string delimiter", "TK_STRING")
       end
+      ls.pos = pos + 1
+      return "["
     ----------------------------------------------------------------
-    elseif c == "=" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "="
-      else self:nextc(ls); return "TK_EQ" end
+    elseif c == 61 then  -- '='
+      if byte(src, pos + 1) == 61 then ls.pos = pos + 2 return "TK_EQ" end
+      ls.pos = pos + 1
+      return "="
+    elseif c == 60 then  -- '<'
+      if byte(src, pos + 1) == 61 then ls.pos = pos + 2 return "TK_LE" end
+      ls.pos = pos + 1
+      return "<"
+    elseif c == 62 then  -- '>'
+      if byte(src, pos + 1) == 61 then ls.pos = pos + 2 return "TK_GE" end
+      ls.pos = pos + 1
+      return ">"
+    elseif c == 126 then  -- '~'
+      if byte(src, pos + 1) == 61 then ls.pos = pos + 2 return "TK_NE" end
+      ls.pos = pos + 1
+      return "~"
     ----------------------------------------------------------------
-    elseif c == "<" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "<"
-      else self:nextc(ls); return "TK_LE" end
-    ----------------------------------------------------------------
-    elseif c == ">" then
-      c = self:nextc(ls)
-      if c ~= "=" then return ">"
-      else self:nextc(ls); return "TK_GE" end
-    ----------------------------------------------------------------
-    elseif c == "~" then
-      c = self:nextc(ls)
-      if c ~= "=" then return "~"
-      else self:nextc(ls); return "TK_NE" end
-    ----------------------------------------------------------------
-    elseif c == "\"" or c == "'" then
-      self:read_string(ls, c, Token)
+    elseif c == 34 or c == 39 then  -- quotes
+      read_string(ls, Token, pos, c)
       return "TK_STRING"
     ----------------------------------------------------------------
-    elseif c == "." then
-      c = self:save_and_next(ls)
-      if self:check_next(ls, ".") then
-        if self:check_next(ls, ".") then
-          return "TK_DOTS"   -- ...
-        elseif self:check_next(ls, "=") then
-          return "TK_CONCATEQ"   -- ..=
-        else return "TK_CONCAT"   -- ..
+    else  -- '.'
+      local c2 = byte(src, pos + 1)
+      if c2 == 46 then
+        local c3 = byte(src, pos + 2)
+        if c3 == 46 then
+          ls.pos = pos + 3
+          return "TK_DOTS"  -- ...
+        elseif c3 == 61 then
+          ls.pos = pos + 3
+          return "TK_CONCATEQ"  -- ..=
         end
-      elseif not string.find(c, "%d") then
-        return "."
-      else
-        self:read_numeral(ls, Token)
+        ls.pos = pos + 2
+        return "TK_CONCAT"  -- ..
+      elseif c2 and CLS[c2] == 4 then
+        read_numeral(ls, Token, pos)
         return "TK_NUMBER"
       end
-    ----------------------------------------------------------------
-    elseif c == "EOZ" then
-      return "TK_EOS"
-    ----------------------------------------------------------------
-    else  -- default
-      if string.find(c, "%s") then
-        -- lua_assert(self:currIsNewline(ls))
-        self:nextc(ls)
-      elseif string.find(c, "%d") then
-        self:read_numeral(ls, Token)
-        return "TK_NUMBER"
-      elseif string.find(c, "[_%a]") then
-        -- identifier or reserved word
-        repeat
-          c = self:save_and_next(ls)
-        until c == "EOZ" or not string.find(c, "[_%w]")
-        local ts = ls.buff
-        local tok = self.enums[ts]
-        if tok then return tok end  -- reserved word?
-        Token.seminfo = ts
-        return "TK_NAME"
-      else
-        self:nextc(ls)
-        return c  -- single-char tokens (+ - / ...)
-      end
-    ----------------------------------------------------------------
-    end--if c
-  end--while
+      ls.pos = pos + 1
+      return "."
+    end
+  end
 end
 
 return luaX
