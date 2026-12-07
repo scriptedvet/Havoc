@@ -21,7 +21,7 @@ local waitDeps = {
 	'CodeZ';
 }
 
-local url = "https://raw.githubusercontent.com/pepsieds/Lua-Interpreter/refs/heads/main"
+local url = "https://raw.githubusercontent.com/scriptedvet/Havoc/refs/heads/main/Luau"
 
 local importCache = {}
 
