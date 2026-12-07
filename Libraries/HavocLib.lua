@@ -22,11 +22,11 @@ local NewNumberSequence = NumberSequence.new;
 local NewNumberSequenceKeypoint = NumberSequenceKeypoint.new;
 
 local LOGO_PATH = "Havoc/logo2.png"
-local LOGO_URL  = "https://raw.githubusercontent.com/sp0zx/Havoc/refs/heads/main/Images/logo2.png"
+local LOGO_URL  = "https://raw.githubusercontent.com/scriptedvet/Havoc/refs/heads/main/Assets/logo2.png"
 
 -- Roblox can't play GIFs, so the spinning logo is a sprite sheet: 75 frames of 64x64, 10 per row, 25 fps
 local SPIN_PATH  = "Havoc/Havoc-logo-spin-sheet.png"
-local SPIN_URL   = "https://raw.githubusercontent.com/sp0zx/Havoc/refs/heads/main/Images/g%C3%B6rsel_2026-11-07_203513844.png"
+local SPIN_URL   = "https://raw.githubusercontent.com/scriptedvet/Havoc/refs/heads/main/Assets/g%C3%B6rsel_2026-11-07_203513844.png"
 local SPIN_SHEET = { Frames = 75; Columns = 10; Cell = 64; Fps = 25; };
 
 local Fetching = {}
@@ -788,7 +788,7 @@ print("rn8")
 
 local ProggyCleanFont;
 do
-	local Asset = Library:RegisterFont("ProggyClean", "https://github.com/networph-private874612748471/curly-octo-memory/raw/refs/heads/main/fs-tahoma-8px.ttf", 400, "normal");
+	local Asset = Library:RegisterFont("ProggyClean", "https://raw.githubusercontent.com/scriptedvet/Havoc/refs/heads/main/Assets/fs-tahoma-8px.ttf", 400, "normal");
 	if Asset then
 		ProggyCleanFont = Font.new(Asset, Enum.FontWeight.Regular, Enum.FontStyle.Normal);
 	else
