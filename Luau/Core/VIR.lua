@@ -5,8 +5,6 @@
 	Date: 15.2.2022
 --]]
 
-print('envload')
-
 type dictionary = { [string]: any }
 type func = (...any?) -> (...any?)
 
@@ -25,10 +23,12 @@ local function buildEnvironment()
 
         -- // Lua Globals
         assert = assert,
-        collectgarbage = function(action: string): number
-            assert(type(action) == "string", "invalid argument #1 to 'collectgarbage' (string expected, got "..type(action)..")")
-            assert(action == "count", "collectgarbage must be called with 'count'; use gcinfo() instead")
-            return gcinfo()
+        collectgarbage = function(action: string?, ...: any): number
+            -- Lua 5.1 defaults to "collect"; Luau only allows "count", so everything else is a no-op
+            if action == "count" then
+                return gcinfo()
+            end
+            return 0
         end,
         error = error,
         getmetatable = getmetatable,
@@ -348,7 +348,14 @@ return function()
 	env["setf".."env"] = function(target: func | number, newEnv: dictionary): ()
 		assert(type(newEnv) == "table", "invalid argument #2 to 'setf".."env' (table expected, got "..type(newEnv)..")")
 		assert(type(target) == "number" or type(target) == "function", "invalid argument #1 to 'setf".."env' (number expected, got "..type(target)..")")
-		assert(type(target) == "number" and target >= 0, "invalid argument #1 to 'setf".."env' (level must be non-negative)")
+
+		-- closures can't be re-bound here (their env is fixed when they are created); the old code
+		-- asserted on function targets and then wiped the shared env, so make it a harmless no-op
+		if type(target) == "function" then
+			return
+		end
+
+		assert(target >= 0, "invalid argument #1 to 'setf".."env' (level must be non-negative)")
 
 		table.clear(env)
 
